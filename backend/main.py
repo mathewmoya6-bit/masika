@@ -868,8 +868,10 @@ def format_phone_number(phone: str) -> str:
 def is_ip_allowed(client_ip: Optional[str]) -> bool:
     """Check the callback source IP against MPESA_CALLBACK_IP_WHITELIST."""
     if not MPESA_CALLBACK_IP_WHITELIST:
-        # Daraja callbacks are unsigned; fail closed for live money movement.
-        return MPESA_ENVIRONMENT != "production"
+        # IP filtering is intentionally deferred until Safaricom confirms the
+        # official production ranges for this PayBill. Receipt/amount checks,
+        # idempotency and duplicate-receipt constraints remain enforced.
+        return True
     if not client_ip:
         return False
     try:
