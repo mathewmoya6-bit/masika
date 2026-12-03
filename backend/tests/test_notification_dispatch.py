@@ -1,6 +1,7 @@
 import os
 import sys
 import unittest
+import asyncio
 from unittest.mock import AsyncMock, patch
 from datetime import datetime, timezone, timedelta
 
@@ -34,7 +35,9 @@ class Query:
         return self
 
     def eq(self, key, value):
-        self.filters.append(lambda row, k=key, v=value: row.get(k) == v)
+        predicate = lambda row, k=key, v=value: row.get(k) == v
+        predicate._filter_key = key
+        self.filters.append(predicate)
         return self
 
     def gte(self, key, value):
@@ -47,6 +50,10 @@ class Query:
 
     def execute(self):
         rows = [row for row in self.db.tables[self.table_name] if all(test(row) for test in self.filters)]
+        if (self.table_name == "notifications" and self.payload is None
+                and self.db.stale_pending_snapshot
+                and any(getattr(test, "_filter_key", None) == "status" for test in self.filters)):
+            rows = [dict(row) for row in self.db.initial_notifications if row.get("status") == "PENDING"]
         if self.limit_count is not None:
             rows = rows[:self.limit_count]
         if self.payload is not None:
@@ -59,6 +66,8 @@ class Query:
 class DB:
     def __init__(self, notifications, members):
         self.tables = {"notifications": notifications, "members": members}
+        self.initial_notifications = [dict(row) for row in notifications]
+        self.stale_pending_snapshot = False
 
     def table(self, name):
         return Query(self, name)
@@ -105,6 +114,26 @@ class NotificationDispatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(first["claimed"], 1)
         self.assertEqual(first["sent"], 1)
         self.assertEqual(second["selected"], 0)
+        self.assertEqual(sender.await_count, 1)
+        self.assertEqual(self.notification["status"], "SENT")
+
+    async def test_overlapping_workers_only_one_wins_atomic_claim(self):
+        self.db.stale_pending_snapshot = True
+
+        async def delayed_sender(**_kwargs):
+            await asyncio.sleep(0.02)
+            return True, "sent"
+
+        sender = AsyncMock(side_effect=delayed_sender)
+        with patch.object(main, "_send_sms", sender):
+            first, second = await asyncio.gather(
+                main.process_pending_notifications("unit-test-key"),
+                main.process_pending_notifications("unit-test-key"),
+            )
+
+        self.assertEqual(first["claimed"] + second["claimed"], 1)
+        self.assertEqual(first["sent"] + second["sent"], 1)
+        self.assertEqual(first["skipped"] + second["skipped"], 1)
         self.assertEqual(sender.await_count, 1)
         self.assertEqual(self.notification["status"], "SENT")
 
