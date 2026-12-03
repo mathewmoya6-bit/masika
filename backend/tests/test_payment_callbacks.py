@@ -126,6 +126,16 @@ def success_callback(amount=300, receipt="RCP123"):
     }}}
 
 
+class CallbackIpAllowlistTests(unittest.TestCase):
+    def test_production_callbacks_fail_closed_without_allowlist(self):
+        with patch.object(main, "MPESA_CALLBACK_IP_WHITELIST", []), patch.object(main, "MPESA_ENVIRONMENT", "production"):
+            self.assertFalse(main.is_ip_allowed("196.201.214.200"))
+
+    def test_nonproduction_callbacks_remain_available_without_allowlist(self):
+        with patch.object(main, "MPESA_CALLBACK_IP_WHITELIST", []), patch.object(main, "MPESA_ENVIRONMENT", "sandbox"):
+            self.assertTrue(main.is_ip_allowed("127.0.0.1"))
+
+
 class PaymentCallbackTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.payment = pending_payment()
