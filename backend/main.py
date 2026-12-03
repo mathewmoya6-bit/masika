@@ -868,7 +868,8 @@ def format_phone_number(phone: str) -> str:
 def is_ip_allowed(client_ip: Optional[str]) -> bool:
     """Check the callback source IP against MPESA_CALLBACK_IP_WHITELIST."""
     if not MPESA_CALLBACK_IP_WHITELIST:
-        return True
+        # Daraja callbacks are unsigned; fail closed for live money movement.
+        return MPESA_ENVIRONMENT != "production"
     if not client_ip:
         return False
     try:
@@ -2014,7 +2015,6 @@ async def reconcile_pending_payments(request: Request, older_than_minutes: int =
                     "result_desc": "Payment verified by M-Pesa status query",
                     "mpesa_receipt": receipt,
                     "mpesa_receipt_number": receipt,
-                    "transaction_reference": receipt,
                     "confirmed_at": now_iso,
                     "verified_at": now_iso,
                     "counts_toward_membership": True,
