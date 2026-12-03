@@ -2096,7 +2096,7 @@ async def activate_registration(payment: dict):
 # ------------------------------------------------------------
 
 @public_router.post("/notifications/process")
-async def process_pending_notifications(x_notification_key: str = Header(default="")):
+async def process_pending_notifications(x_notification_key: str = Header(default=""), notification_id: Optional[str] = None):
     if not NOTIFICATION_PROCESS_KEY:
         raise HTTPException(status_code=500, detail="NOTIFICATION_PROCESS_KEY is not configured")
     if x_notification_key != NOTIFICATION_PROCESS_KEY:
@@ -2109,9 +2109,11 @@ async def process_pending_notifications(x_notification_key: str = Header(default
         .select("id, member_id, message, notification_type, channel")
         .eq("channel", "SMS")
         .eq("status", "PENDING")
-        .limit(50)
-        .execute()
+        .gte("created_at", (datetime.now(timezone.utc) - timedelta(days=7)).isoformat())
     )
+    if notification_id:
+        result = result.eq("id", notification_id)
+    result = result.limit(50).execute()
 
     notifications = result.data or []
     sent = 0
