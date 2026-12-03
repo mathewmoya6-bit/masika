@@ -2128,6 +2128,12 @@ async def activate_registration(payment: dict):
 
 @public_router.post("/notifications/process")
 async def process_pending_notifications(x_notification_key: str = Header(default=""), notification_id: Optional[str] = None):
+    """Dispatch SMS with an atomic PENDING -> PROCESSING claim.
+
+    Only the worker that wins the conditional update may contact the provider.
+    Ambiguous provider outcomes remain PROCESSING for manual reconciliation;
+    they are never automatically returned to PENDING and resent.
+    """
     if not NOTIFICATION_PROCESS_KEY:
         raise HTTPException(status_code=500, detail="NOTIFICATION_PROCESS_KEY is not configured")
     if x_notification_key != NOTIFICATION_PROCESS_KEY:
@@ -2144,20 +2150,50 @@ async def process_pending_notifications(x_notification_key: str = Header(default
     )
     if notification_id:
         result = result.eq("id", notification_id)
-    result = result.limit(50).execute()
+    notifications = result.limit(50).execute().data or []
 
-    notifications = result.data or []
-    sent = 0
-    failed = 0
+    claimed = sent = failed = skipped = ambiguous = 0
 
     for notification in notifications:
+        notification_id_value = notification["id"]
+        claim = (
+            supabase.table("notifications")
+            .update({
+                "status": "PROCESSING",
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+                "failure_reason": "Dispatch claimed; provider outcome pending.",
+            })
+            .eq("id", notification_id_value)
+            .eq("status", "PENDING")
+            .select("id")
+            .execute()
+        )
+        if not claim.data:
+            skipped += 1
+            continue
+        claimed += 1
+
+        def finish(status_value: str, reason: Optional[str] = None, sent_at: Optional[str] = None):
+            payload = {
+                "status": status_value,
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+                "failure_reason": reason,
+            }
+            if sent_at:
+                payload["sent_at"] = sent_at
+            return (
+                supabase.table("notifications")
+                .update(payload)
+                .eq("id", notification_id_value)
+                .eq("status", "PROCESSING")
+                .select("id")
+                .execute()
+            )
+
         member_id = notification.get("member_id")
         if not member_id:
-            failed += 1
-            supabase.table("notifications").update({
-                "status": "FAILED",
-                "failure_reason": "Notification has no member_id",
-            }).eq("id", notification["id"]).execute()
+            if finish("FAILED", "Notification has no member_id").data:
+                failed += 1
             continue
 
         member_result = (
@@ -2168,13 +2204,9 @@ async def process_pending_notifications(x_notification_key: str = Header(default
             .execute()
         )
         member = member_result.data[0] if member_result.data else None
-
         if not member:
-            failed += 1
-            supabase.table("notifications").update({
-                "status": "FAILED",
-                "failure_reason": "Member not found",
-            }).eq("id", notification["id"]).execute()
+            if finish("FAILED", "Member not found").data:
+                failed += 1
             continue
 
         phone = str(member.get("phone") or "").strip()
@@ -2191,19 +2223,28 @@ async def process_pending_notifications(x_notification_key: str = Header(default
             )
 
         if success:
-            sent += 1
-            supabase.table("notifications").update({
-                "status": "SENT",
-                "sent_at": datetime.now().isoformat(),
-            }).eq("id", notification["id"]).execute()
+            if finish("SENT", None, datetime.now(timezone.utc).isoformat()).data:
+                sent += 1
+            else:
+                logger.error("SMS %s was accepted but its PROCESSING row could not be finalized; reconcile manually", notification_id_value)
+        elif any(marker in str(detail) for marker in ("TextSMS request error", "TextSMS HTTP 5", "TextSMS HTTP 200:")):
+            ambiguous += 1
+            finish("PROCESSING", f"Ambiguous provider outcome; manual reconciliation required: {detail}"[:500])
+            logger.error("SMS %s has ambiguous provider outcome; retained PROCESSING", notification_id_value)
         else:
-            failed += 1
-            supabase.table("notifications").update({
-                "status": "FAILED",
-                "failure_reason": detail,
-            }).eq("id", notification["id"]).execute()
+            if finish("FAILED", str(detail)[:500]).data:
+                failed += 1
 
-    return {"success": True, "processed": len(notifications), "sent": sent, "failed": failed}
+    return {
+        "success": True,
+        "selected": len(notifications),
+        "claimed": claimed,
+        "processed": claimed,
+        "sent": sent,
+        "failed": failed,
+        "skipped": skipped,
+        "ambiguous": ambiguous,
+    }
 
 # ============================================================
 # PAYMENT VALIDATION / MEMBERSHIP RECONCILIATION
