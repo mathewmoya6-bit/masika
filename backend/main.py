@@ -46,6 +46,7 @@ from fastapi import FastAPI, HTTPException, status, Request, Depends, APIRouter,
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from pydantic import BaseModel, EmailStr
+from payment_safety import validate_stk_callback_success
 
 try:
     from supabase import create_client
@@ -1835,33 +1836,34 @@ _CALLBACK_ACK = {"ResultCode": 0, "ResultDesc": "Accepted"}
 
 @public_router.post("/payment/callback")
 async def payment_callback(request: Request):
-    """Safaricom M-Pesa STK callback. Always acknowledges so Safaricom does not retry."""
-
+    """Safaricom M-Pesa STK callback; only verified, matching payments are credited."""
     client_ip = request.client.host if request.client else None
     if not is_ip_allowed(client_ip):
-        logger.warning(f"Rejected M-Pesa callback from disallowed IP: {client_ip}")
+        logger.warning("Rejected M-Pesa callback from disallowed IP: %s", client_ip)
         raise HTTPException(status_code=403, detail="Forbidden")
+    if not supabase:
+        return {"ResultCode": 1, "ResultDesc": "Database unavailable"}
 
     try:
         data = await request.json()
-    except Exception as e:
-        logger.error(f"Payment callback JSON error: {e}")
+    except Exception:
+        logger.warning("M-Pesa callback contained invalid JSON")
         return _CALLBACK_ACK
-
-    logger.info(f"M-Pesa callback received: {data}")
+    if not isinstance(data, dict):
+        logger.warning("M-Pesa callback payload was not an object")
+        return _CALLBACK_ACK
 
     try:
         stk_callback = (data.get("Body") or {}).get("stkCallback") or {}
         checkout_request_id = stk_callback.get("CheckoutRequestID")
         result_desc = stk_callback.get("ResultDesc")
-
         try:
             result_code = int(stk_callback.get("ResultCode"))
         except (TypeError, ValueError):
             result_code = None
 
-        if not checkout_request_id:
-            logger.warning("M-Pesa callback missing CheckoutRequestID")
+        if not checkout_request_id or result_code is None:
+            logger.warning("M-Pesa callback missing CheckoutRequestID or valid ResultCode")
             return _CALLBACK_ACK
 
         result = (
@@ -1869,111 +1871,101 @@ async def payment_callback(request: Request):
             .eq("checkout_request_id", checkout_request_id).limit(1).execute()
         )
         if not result.data:
-            logger.warning(f"Payment not found: {checkout_request_id}")
-            return {"ResultCode": 0, "ResultDesc": "Payment record not found"}
-
+            logger.warning("M-Pesa callback has no matching payment: %s", checkout_request_id)
+            return _CALLBACK_ACK
         payment = result.data[0]
         payment_id = payment["id"]
 
-        # Idempotency: don't reactivate, overwrite the receipt or double-count.
-        if (
-            str(payment.get("payment_status", "")).upper() == "SUCCESSFUL"
-            and payment.get("mpesa_receipt_number")
-        ):
-            logger.info(f"Payment already successful: {payment_id}")
+        # Terminal records (including manually accepted payments) are immutable to callbacks.
+        if str(payment.get("payment_status") or "").upper() != "PENDING" or str(payment.get("status") or "").lower() != "pending":
+            logger.info("Ignoring callback for non-pending payment %s", payment_id)
             return {"ResultCode": 0, "ResultDesc": "Already processed"}
 
-        mpesa_receipt = None
-        callback_amount = None
-        callback_phone = None
-        transaction_date = None
-
-        for item in (stk_callback.get("CallbackMetadata") or {}).get("Item") or []:
-            name = item.get("Name")
-            value = item.get("Value")
-            if name == "MpesaReceiptNumber":
-                mpesa_receipt = str(value) if value is not None else None
-            elif name == "Amount":
-                callback_amount = value
-            elif name == "PhoneNumber":
-                callback_phone = str(value) if value is not None else None
-            elif name == "TransactionDate":
-                transaction_date = value
-
-        # Supabase REST does not interpret "now()" as SQL, so use a Python UTC timestamp.
         now_iso = datetime.now(timezone.utc).isoformat()
-
         if result_code == 0:
+            metadata = (stk_callback.get("CallbackMetadata") or {}).get("Item") or []
+            fields = {}
+            for item in metadata:
+                if isinstance(item, dict) and item.get("Name"):
+                    fields[item["Name"]] = item.get("Value")
+            receipt = str(fields.get("MpesaReceiptNumber") or "").strip()
+            valid, reason = validate_stk_callback_success(
+                payment, receipt, fields.get("Amount")
+            )
+            if not valid:
+                # Leave the row pending. The authenticated reconciliation sweep can query Daraja.
+                logger.error("Rejected unverified success callback for %s: %s", payment_id, reason)
+                return _CALLBACK_ACK
+
+            duplicate = (
+                supabase.table("payments").select("id")
+                .eq("mpesa_receipt_number", receipt).limit(1).execute()
+            )
+            if duplicate.data and duplicate.data[0].get("id") != payment_id:
+                logger.error("M-Pesa receipt %s is already attached to another payment", receipt)
+                return _CALLBACK_ACK
+
             update_data = {
                 "payment_status": "SUCCESSFUL",
                 "status": "completed",
                 "result_code": 0,
                 "result_desc": result_desc or "Payment successful",
-                "mpesa_receipt": mpesa_receipt,
-                "mpesa_receipt_number": mpesa_receipt,
+                "mpesa_receipt": receipt,
+                "mpesa_receipt_number": receipt,
+                "transaction_reference": receipt,
                 "confirmed_at": now_iso,
                 "verified_at": now_iso,
                 "counts_toward_membership": True,
                 "raw_callback": data,
                 "updated_at": now_iso,
             }
-
-            if callback_amount is not None:
-                try:
-                    update_data["amount"] = float(callback_amount)
-                except (TypeError, ValueError):
-                    pass
-
+            callback_phone = fields.get("PhoneNumber")
             if callback_phone:
-                update_data["phone_number"] = callback_phone
-                update_data["phone"] = callback_phone
+                update_data["phone_number"] = str(callback_phone)
+                update_data["phone"] = str(callback_phone)
+            if fields.get("TransactionDate"):
+                update_data["notes"] = f"M-Pesa transaction date: {fields['TransactionDate']}"
 
-            if transaction_date:
-                update_data["notes"] = f"M-Pesa transaction date: {transaction_date}"
+            updated = (
+                supabase.table("payments").update(update_data)
+                .eq("id", payment_id).eq("payment_status", "PENDING")
+                .eq("status", "pending").execute()
+            )
+            if not updated.data:
+                logger.info("Payment %s was concurrently processed; callback ignored", payment_id)
+                return {"ResultCode": 0, "ResultDesc": "Already processed"}
 
-            supabase.table("payments").update(update_data).eq("checkout_request_id", checkout_request_id).execute()
-            logger.info(f"M-Pesa payment SUCCESSFUL: {checkout_request_id}, receipt={mpesa_receipt}")
-
-            # The DB trigger has already updated the member's payment totals;
-            # this only re-derives status/validation metadata from them.
-            member_id = payment.get("member_id")
-            if member_id:
+            if payment.get("member_id"):
                 try:
-                    calculate_member_payment_validation(member_id)
-                except Exception as e:
-                    logger.exception(f"Post-payment validation failed for {member_id}: {e}")
+                    calculate_member_payment_validation(payment["member_id"])
+                except Exception:
+                    logger.exception("Post-payment validation failed for member %s", payment["member_id"])
 
             refreshed = supabase.table("payments").select("*").eq("id", payment_id).limit(1).execute()
             payment_for_activation = refreshed.data[0] if refreshed.data else {**payment, **update_data}
-
-            try:
-                await activate_registration(payment_for_activation)
-            except Exception as e:
-                logger.exception(f"Activation error for {payment_id}: {e}")
-
+            await activate_registration(payment_for_activation)
         else:
-            supabase.table("payments").update({
+            failed_update = {
                 "payment_status": "FAILED",
                 "status": "failed",
                 "result_code": result_code,
                 "result_desc": result_desc,
-                "failure_reason": result_desc,
+                "failure_reason": result_desc or "M-Pesa transaction failed",
                 "confirmed_at": now_iso,
                 "verified_at": now_iso,
                 "counts_toward_membership": False,
                 "raw_callback": data,
                 "updated_at": now_iso,
-            }).eq("checkout_request_id", checkout_request_id).execute()
-
-            logger.info(
-                f"M-Pesa payment FAILED: {checkout_request_id}, code={result_code}, reason={result_desc}"
-            )
+            }
+            supabase.table("payments").update(failed_update).eq("id", payment_id).eq("payment_status", "PENDING").eq("status", "pending").execute()
+            logger.info("M-Pesa payment failed: %s code=%s", checkout_request_id, result_code)
 
         return _CALLBACK_ACK
-
-    except Exception as e:
-        logger.exception(f"Payment callback processing error: {e}")
+    except Exception:
+        logger.exception("Payment callback processing error")
+        # Acknowledge callbacks; the secured reconciliation job recovers unresolved payments.
         return _CALLBACK_ACK
+
 
 # ------------------------------------------------------------
 # Reconciliation sweep
@@ -1982,53 +1974,91 @@ async def payment_callback(request: Request):
 @public_router.post("/payment/reconcile")
 async def reconcile_pending_payments(request: Request, older_than_minutes: int = 2, limit: int = 25):
     if not RECONCILE_SECRET:
-        raise HTTPException(status_code=503, detail="Reconciliation is not configured (RECONCILE_SECRET unset)")
+        raise HTTPException(status_code=503, detail="Reconciliation is not configured")
     if request.headers.get("X-Reconcile-Key") != RECONCILE_SECRET:
         raise HTTPException(status_code=403, detail="Forbidden")
     if not supabase:
         raise HTTPException(status_code=500, detail="Database not available")
+    if older_than_minutes < 1 or older_than_minutes > 1440 or limit < 1 or limit > 100:
+        raise HTTPException(status_code=400, detail="Invalid reconciliation window or limit")
 
-    cutoff = (datetime.now() - timedelta(minutes=older_than_minutes)).isoformat()
-
+    cutoff = (datetime.now(timezone.utc) - timedelta(minutes=older_than_minutes)).isoformat()
     pending = (
-        supabase.table("payments")
-        .select("*")
-        .eq("status", "pending")
+        supabase.table("payments").select("*")
+        .eq("status", "pending").eq("payment_status", "PENDING")
         .not_.is_("checkout_request_id", "null")
-        .lte("created_at", cutoff)
-        .limit(limit)
-        .execute()
+        .lte("created_at", cutoff).limit(limit).execute()
     )
-
     resolved, still_pending, errors = [], [], []
-
     for payment in pending.data or []:
         checkout_request_id = payment.get("checkout_request_id")
+        payment_id = payment["id"]
         try:
             result = await query_mpesa_transaction_status(checkout_request_id)
+            now_iso = datetime.now(timezone.utc).isoformat()
             if result.get("success"):
-                supabase.table("payments").update({
+                receipt = str(result.get("receipt") or "").strip()
+                if not receipt:
+                    still_pending.append({"checkout_request_id": checkout_request_id, "reason": "provider_success_without_receipt"})
+                    continue
+                duplicate = (
+                    supabase.table("payments").select("id")
+                    .eq("mpesa_receipt_number", receipt).limit(1).execute()
+                )
+                if duplicate.data and duplicate.data[0].get("id") != payment_id:
+                    errors.append({"checkout_request_id": checkout_request_id, "reason": "receipt_already_used"})
+                    continue
+                update_data = {
+                    "payment_status": "SUCCESSFUL",
                     "status": "completed",
-                    "mpesa_receipt": result.get("receipt"),
-                    "updated_at": datetime.now().isoformat(),
-                }).eq("id", payment["id"]).execute()
-                await activate_registration(payment)
+                    "result_code": 0,
+                    "result_desc": "Payment verified by M-Pesa status query",
+                    "mpesa_receipt": receipt,
+                    "mpesa_receipt_number": receipt,
+                    "transaction_reference": receipt,
+                    "confirmed_at": now_iso,
+                    "verified_at": now_iso,
+                    "counts_toward_membership": True,
+                    "updated_at": now_iso,
+                }
+                updated = (
+                    supabase.table("payments").update(update_data)
+                    .eq("id", payment_id).eq("payment_status", "PENDING")
+                    .eq("status", "pending").execute()
+                )
+                if not updated.data:
+                    resolved.append({"checkout_request_id": checkout_request_id, "outcome": "concurrently_processed"})
+                    continue
+                refreshed = supabase.table("payments").select("*").eq("id", payment_id).limit(1).execute()
+                final_payment = refreshed.data[0] if refreshed.data else {**payment, **update_data}
+                if final_payment.get("member_id"):
+                    try:
+                        calculate_member_payment_validation(final_payment["member_id"])
+                    except Exception:
+                        logger.exception("Reconciliation validation failed for payment %s", payment_id)
+                await activate_registration(final_payment)
                 resolved.append({"checkout_request_id": checkout_request_id, "outcome": "completed"})
             elif result.get("failed"):
-                supabase.table("payments").update({
+                failed_update = {
+                    "payment_status": "FAILED",
                     "status": "failed",
+                    "result_code": result.get("result_code"),
+                    "result_desc": result.get("reason") or "M-Pesa transaction failed",
                     "failure_reason": result.get("reason") or "M-Pesa transaction failed",
-                    "updated_at": datetime.now().isoformat(),
-                }).eq("id", payment["id"]).execute()
+                    "verified_at": now_iso,
+                    "counts_toward_membership": False,
+                    "updated_at": now_iso,
+                }
+                supabase.table("payments").update(failed_update).eq("id", payment_id).eq("payment_status", "PENDING").eq("status", "pending").execute()
                 resolved.append({"checkout_request_id": checkout_request_id, "outcome": "failed"})
             else:
-                still_pending.append(checkout_request_id)
-        except Exception as e:
-            logger.error(f"Reconciliation error for {checkout_request_id}: {e}")
-            errors.append(checkout_request_id)
+                still_pending.append({"checkout_request_id": checkout_request_id, "reason": "provider_pending_or_unavailable"})
+        except Exception:
+            logger.exception("Reconciliation error for checkout %s", checkout_request_id)
+            errors.append({"checkout_request_id": checkout_request_id, "reason": "processing_error"})
 
     return {
-        "success": True,
+        "success": len(errors) == 0,
         "checked": len(pending.data or []),
         "resolved": resolved,
         "still_pending": still_pending,
