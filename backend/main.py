@@ -1912,7 +1912,6 @@ async def payment_callback(request: Request):
                 "result_desc": result_desc or "Payment successful",
                 "mpesa_receipt": receipt,
                 "mpesa_receipt_number": receipt,
-                "transaction_reference": receipt,
                 "confirmed_at": now_iso,
                 "verified_at": now_iso,
                 "counts_toward_membership": True,
