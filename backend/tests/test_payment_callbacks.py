@@ -25,9 +25,11 @@ class FakeQuery:
         self.filters = []
         self.max_rows = None
         self.returning = False
+        self.negate_next = False
 
     @property
     def not_(self):
+        self.negate_next = True
         return self
 
     def select(self, *_args, **_kwargs):
@@ -45,7 +47,11 @@ class FakeQuery:
 
     def is_(self, key, value):
         if value == "null":
-            self.filters.append(lambda row, k=key: row.get(k) is None)
+            if self.negate_next:
+                self.filters.append(lambda row, k=key: row.get(k) is not None)
+            else:
+                self.filters.append(lambda row, k=key: row.get(k) is None)
+        self.negate_next = False
         return self
 
     def lte(self, key, value):
