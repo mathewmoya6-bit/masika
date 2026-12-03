@@ -1929,7 +1929,7 @@ async def payment_callback(request: Request):
             updated = (
                 supabase.table("payments").update(update_data)
                 .eq("id", payment_id).eq("payment_status", "PENDING")
-                .eq("status", "pending").execute()
+                .eq("status", "pending").select("id").execute()
             )
             if not updated.data:
                 logger.info("Payment %s was concurrently processed; callback ignored", payment_id)
@@ -2024,7 +2024,7 @@ async def reconcile_pending_payments(request: Request, older_than_minutes: int =
                 updated = (
                     supabase.table("payments").update(update_data)
                     .eq("id", payment_id).eq("payment_status", "PENDING")
-                    .eq("status", "pending").execute()
+                    .eq("status", "pending").select("id").execute()
                 )
                 if not updated.data:
                     resolved.append({"checkout_request_id": checkout_request_id, "outcome": "concurrently_processed"})
