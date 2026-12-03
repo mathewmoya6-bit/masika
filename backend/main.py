@@ -2118,10 +2118,19 @@ async def process_pending_notifications(x_notification_key: str = Header(default
     failed = 0
 
     for notification in notifications:
+        member_id = notification.get("member_id")
+        if not member_id:
+            failed += 1
+            supabase.table("notifications").update({
+                "status": "FAILED",
+                "failure_reason": "Notification has no member_id",
+            }).eq("id", notification["id"]).execute()
+            continue
+
         member_result = (
             supabase.table("members")
             .select("member_number, first_name, last_name, phone")
-            .eq("id", notification["member_id"])
+            .eq("id", member_id)
             .limit(1)
             .execute()
         )
@@ -2135,10 +2144,18 @@ async def process_pending_notifications(x_notification_key: str = Header(default
             }).eq("id", notification["id"]).execute()
             continue
 
-        full_name = f"{member.get('first_name', '')} {member.get('last_name', '')}".strip()
-        success, detail = await send_payment_reminder_sms(
-            phone=member["phone"], name=full_name, member_number=member["member_number"]
-        )
+        phone = str(member.get("phone") or "").strip()
+        message = str(notification.get("message") or "").strip()
+        if not phone:
+            success, detail = False, "Member has no phone number"
+        elif not message:
+            success, detail = False, "Notification message is empty"
+        else:
+            success, detail = await _send_sms(
+                phone=phone,
+                message=message,
+                label=f"notification SMS ({notification.get('notification_type') or 'general'})",
+            )
 
         if success:
             sent += 1
