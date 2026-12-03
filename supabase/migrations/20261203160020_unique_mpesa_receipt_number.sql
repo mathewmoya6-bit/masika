@@ -1,0 +1,1 @@
+CREATE UNIQUE INDEX IF NOT EXISTS payments_mpesa_receipt_number_unique ON public.payments (mpesa_receipt_number) WHERE mpesa_receipt_number IS NOT NULL AND btrim(mpesa_receipt_number) <> '' AND mpesa_receipt_number <> 'XXXXXXXXXX';
