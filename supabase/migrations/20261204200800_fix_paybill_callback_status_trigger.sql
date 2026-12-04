@@ -83,11 +83,12 @@ BEGIN
     END IF;
 
     -- If a payment is reassigned, refresh the previous member as well.
-    IF TG_OP = 'UPDATE'
-       AND OLD.member_id IS NOT NULL
-       AND OLD.member_id IS DISTINCT FROM NEW.member_id
-    THEN
-        PERFORM public.refresh_member_status_after_payment(OLD.member_id);
+    IF TG_OP = 'UPDATE' THEN
+        IF OLD.member_id IS NOT NULL
+           AND OLD.member_id IS DISTINCT FROM NEW.member_id
+        THEN
+            PERFORM public.refresh_member_status_after_payment(OLD.member_id);
+        END IF;
     END IF;
 
     RETURN NEW;
