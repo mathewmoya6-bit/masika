@@ -3225,10 +3225,9 @@ async def mratiba_callback(request: Request):
 def _normalise_member_account(raw) -> str:
     """Normalize Masika account references to the database's canonical format.
 
-    Existing member records use unpadded numbers (for example MSK82249).
-    Accept inputs such as 'msk 82249', 'MSK-082249', and 'MSK82249', but
-    remove leading zeroes so they all resolve to the stored MSK82249 value.
-    Non-MSK references are returned uppercased with separators removed.
+    Preserve zero-padded identifiers when they are supplied. The caller first
+    checks the exact member number, then falls back to the legacy unpadded
+    representation only if there is no exact match.
     """
     # Preserve padded identifiers exactly (for example MSK000001).
     # A legacy unpadded lookup is attempted only after exact lookup fails.
@@ -3278,7 +3277,7 @@ async def _record_paybill_payment(data: dict) -> dict:
         # Exact padded matches always win; fallback is attempted only when
         # there is no exact match.
         if not member:
-            numeric_ref = re.fullmatch(r"MSK0*(\\d{1,6})", account)
+            numeric_ref = re.fullmatch(r"MSK0*(\d{1,6})", account)
             if numeric_ref:
                 legacy_account = f"MSK{int(numeric_ref.group(1))}"
                 if legacy_account != account:
