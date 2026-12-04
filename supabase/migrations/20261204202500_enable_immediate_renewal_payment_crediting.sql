@@ -157,8 +157,7 @@ BEGIN
   PERFORM public.evaluate_renewals();
   RETURN v_count;
 END;
-$function$
-
+$function$;
 
 REVOKE ALL ON FUNCTION public.reconcile_renewal_payments()
     FROM PUBLIC, anon, authenticated;
