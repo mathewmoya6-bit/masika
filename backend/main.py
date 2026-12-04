@@ -3230,11 +3230,9 @@ def _normalise_member_account(raw) -> str:
     remove leading zeroes so they all resolve to the stored MSK82249 value.
     Non-MSK references are returned uppercased with separators removed.
     """
-    s = re.sub(r"[\s\-_]", "", str(raw or "")).upper()
-    m = re.fullmatch(r"MSK0*(\d{1,6})", s)
-    if m:
-        return f"MSK{int(m.group(1))}"
-    return s
+    # Preserve padded identifiers exactly (for example MSK000001).
+    # A legacy unpadded lookup is attempted only after exact lookup fails.
+    return re.sub(r"[\\s\\-_]", "", str(raw or "")).upper()
 
 
 async def _record_paybill_payment(data: dict) -> dict:
@@ -3276,6 +3274,19 @@ async def _record_paybill_payment(data: dict) -> dict:
             .eq("member_number", account).limit(1).execute()
         )
         member = res.data[0] if res.data else None
+        # Backward compatibility for historical unpadded member numbers.
+        # Exact padded matches always win; fallback is attempted only when
+        # there is no exact match.
+        if not member:
+            numeric_ref = re.fullmatch(r"MSK0*(\\d{1,6})", account)
+            if numeric_ref:
+                legacy_account = f"MSK{int(numeric_ref.group(1))}"
+                if legacy_account != account:
+                    legacy_res = (
+                        supabase.table("members").select("id, member_number, phone")
+                        .eq("member_number", legacy_account).limit(1).execute()
+                    )
+                    member = legacy_res.data[0] if legacy_res.data else None
 
     if not member:
         logger.error(
