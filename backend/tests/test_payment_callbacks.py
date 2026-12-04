@@ -228,5 +228,15 @@ class ReconciliationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(result["still_pending"]), 1)
 
 
+class MemberAccountNormalizationTests(unittest.TestCase):
+    def test_preserves_zero_padded_member_numbers(self):
+        self.assertEqual(main._normalise_member_account("MSK000001"), "MSK000001")
+        self.assertEqual(main._normalise_member_account("msk-000001"), "MSK000001")
+
+    def test_removes_formatting_without_changing_numeric_suffix(self):
+        self.assertEqual(main._normalise_member_account(" msk 082249 "), "MSK082249")
+        self.assertEqual(main._normalise_member_account("MSK82249"), "MSK82249")
+
+
 if __name__ == "__main__":
     unittest.main()
