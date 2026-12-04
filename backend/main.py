@@ -3231,7 +3231,7 @@ def _normalise_member_account(raw) -> str:
     """
     # Preserve padded identifiers exactly (for example MSK000001).
     # A legacy unpadded lookup is attempted only after exact lookup fails.
-    return re.sub(r"[\\s\\-_]", "", str(raw or "")).upper()
+    return re.sub(r"[\s\-_]", "", str(raw or "")).upper()
 
 
 async def _record_paybill_payment(data: dict) -> dict:
