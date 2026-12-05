@@ -3324,6 +3324,61 @@ async def _record_paybill_payment(data: dict) -> dict:
 
     now = datetime.now(timezone.utc).isoformat()
 
+    # Daraja can deliver a C2B confirmation for an STK-initiated Paybill
+    # payment as well as the STK callback. If the membership reference,
+    # amount and recent pending/successful STK row identify exactly one
+    # payment, attach the receipt to that row instead of creating a second
+    # contribution. Ambiguous matches deliberately fall through to the
+    # ordinary C2B path rather than risking a false credit.
+    if member:
+        recent_cutoff = (datetime.now(timezone.utc) - timedelta(minutes=15)).isoformat()
+        stk_matches = (
+            supabase.table("payments")
+            .select("id,member_id,phone,amount,status,payment_status,checkout_request_id,mpesa_receipt_number")
+            .eq("member_id", member["id"])
+            .eq("amount", amount)
+            .eq("payment_method", "mpesa")
+            .not_.is_("checkout_request_id", "null")
+            .is_("mpesa_receipt_number", "null")
+            .gte("created_at", recent_cutoff)
+            .limit(2)
+            .execute()
+        ).data or []
+        if len(stk_matches) == 1:
+            stk_payment = stk_matches[0]
+            linked_update = {
+                "mpesa_receipt": receipt,
+                "mpesa_receipt_number": receipt,
+                "confirmed_at": now,
+                "verified_at": now,
+                "counts_toward_membership": True,
+                "raw_callback": data,
+                "updated_at": now,
+            }
+            # Preserve an already verified STK status; otherwise confirm it.
+            if str(stk_payment.get("payment_status") or "").upper() == "PENDING":
+                linked_update.update({
+                    "payment_status": "SUCCESSFUL",
+                    "status": "completed",
+                    "result_code": 0,
+                    "result_desc": "Confirmed by Safaricom Paybill callback",
+                })
+            supabase.table("payments").update(linked_update).eq("id", stk_payment["id"]).is_(
+                "mpesa_receipt_number", "null"
+            ).execute()
+            _reconcile_paybill_credit(member["id"])
+            sms_phone = normalised_phone or member.get("phone") or stk_payment.get("phone")
+            if sms_phone:
+                try:
+                    await send_payment_confirmation_sms(sms_phone, str(amount), str(member["member_number"]))
+                except Exception:
+                    logger.exception("STK-linked Paybill confirmation SMS failed for member %s", member["id"])
+            logger.info(
+                "Paybill C2B receipt linked to existing STK payment: receipt=%s payment_id=%s member=%s",
+                receipt, stk_payment["id"], member["member_number"],
+            )
+            return {"ResultCode": 0, "ResultDesc": "STK payment matched and reconciled"}
+
     # payment_date comes from Safaricom's TransTime (YYYYMMDDHHMMSS); fall
     # back to today's UTC date if it cannot be parsed.
     payment_date = datetime.now(timezone.utc).date().isoformat()
