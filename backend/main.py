@@ -3234,6 +3234,25 @@ def _normalise_member_account(raw) -> str:
     return re.sub(r"[\s\-_]", "", str(raw or "")).upper()
 
 
+def _reconcile_paybill_credit(member_id: str) -> None:
+    """
+    Rebuild the member contribution ledger and renewal allocations after a
+    confirmed Paybill payment. Both database routines are idempotent; if
+    either fails, the callback returns a retryable error and a duplicate
+    Safaricom delivery runs reconciliation again without inserting twice.
+    """
+    if not member_id:
+        return
+    if not supabase:
+        raise RuntimeError("Database unavailable during payment reconciliation")
+
+    supabase.rpc(
+        "rebuild_member_payment_ledger", {"p_member": member_id}
+    ).execute()
+    supabase.rpc("reconcile_renewal_payments", {}).execute()
+    logger.info("Paybill credit reconciliation completed for member_id=%s", member_id)
+
+
 async def _record_paybill_payment(data: dict) -> dict:
     """Save one Paybill C2B confirmation. Safe to call twice with the same TransID."""
     receipt = str(data.get("TransID") or "").strip()
@@ -3255,13 +3274,18 @@ async def _record_paybill_payment(data: dict) -> dict:
 
     # ---- Idempotency: Safaricom may resend the same confirmation. ----
     dup = (
-        supabase.table("payments").select("id")
+        supabase.table("payments").select("id,member_id")
         .eq("mpesa_receipt_number", receipt).limit(1).execute()
     )
     if dup.data:
+        existing = dup.data[0]
+        # A prior delivery may have saved the receipt but failed during
+        # reconciliation. Retry credit allocation before acknowledging it.
+        if existing.get("member_id"):
+            _reconcile_paybill_credit(existing["member_id"])
         logger.info(
-            "Paybill duplicate receipt ignored: receipt=%s payment_id=%s",
-            receipt, dup.data[0].get("id"),
+            "Paybill duplicate receipt safely reconciled: receipt=%s payment_id=%s",
+            receipt, existing.get("id"),
         )
         return {"ResultCode": 0, "ResultDesc": "Already processed"}
 
@@ -3370,11 +3394,10 @@ async def _record_paybill_payment(data: dict) -> dict:
     )
 
     if member:
-        # Re-derive the member's status from the trigger-owned totals.
-        try:
-            calculate_member_payment_validation(member["id"])
-        except Exception:
-            logger.exception("Paybill payment validation failed for member %s", member["id"])
+        # Credit the member ledger and renewal balances before acknowledging
+        # the callback. A retry will find the saved receipt and repeat this
+        # idempotent reconciliation without creating a second payment.
+        _reconcile_paybill_credit(member["id"])
 
         # Best-effort confirmation SMS to the payer.
         sms_phone = normalised_phone or member.get("phone")
