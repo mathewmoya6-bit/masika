@@ -2162,13 +2162,15 @@ async def process_pending_notifications(x_notification_key: str = Header(default
                 "status": "PROCESSING",
                 "updated_at": datetime.now(timezone.utc).isoformat(),
                 "failure_reason": "Dispatch claimed; provider outcome pending.",
-            })
+            }, count="exact")
             .eq("id", notification_id_value)
             .eq("status", "PENDING")
-            .select("id")
             .execute()
         )
-        if not claim.data:
+        # PostgREST returns the affected-row count without requesting a
+        # representation. This works with the pinned supabase-py client,
+        # whose update builder does not expose .select().
+        if not claim.count:
             skipped += 1
             continue
         claimed += 1
@@ -2183,10 +2185,9 @@ async def process_pending_notifications(x_notification_key: str = Header(default
                 payload["sent_at"] = sent_at
             return (
                 supabase.table("notifications")
-                .update(payload)
+                .update(payload, count="exact")
                 .eq("id", notification_id_value)
                 .eq("status", "PROCESSING")
-                .select("id")
                 .execute()
             )
 
