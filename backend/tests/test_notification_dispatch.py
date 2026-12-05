@@ -72,6 +72,27 @@ class DB:
     def table(self, name):
         return Query(self, name)
 
+    def rpc(self, name, params):
+        if name != "claim_pending_notification":
+            raise AssertionError(f"Unexpected RPC: {name}")
+        notification_id = params["p_notification_id"]
+
+        class RpcQuery:
+            def execute(_self):
+                for row in self.tables["notifications"]:
+                    if (row.get("id") == notification_id
+                            and row.get("channel") == "SMS"
+                            and row.get("status") == "PENDING"):
+                        row.update({
+                            "status": "PROCESSING",
+                            "updated_at": datetime.now(timezone.utc).isoformat(),
+                            "failure_reason": "Dispatch claimed; provider outcome pending.",
+                        })
+                        return Result(True)
+                return Result(False)
+
+        return RpcQuery()
+
 
 def pending_notification(**overrides):
     row = {

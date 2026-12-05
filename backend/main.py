@@ -2212,18 +2212,12 @@ async def process_pending_notifications(x_notification_key: str = Header(default
 
     for notification in notifications:
         notification_id_value = notification["id"]
-        claim = (
-            supabase.table("notifications")
-            .update({
-                "status": "PROCESSING",
-                "updated_at": datetime.now(timezone.utc).isoformat(),
-                "failure_reason": "Dispatch claimed; provider outcome pending.",
-            })
-            .eq("id", notification_id_value)
-            .eq("status", "PENDING")
-            .select("id")
-            .execute()
-        )
+        # Use a database RPC for the atomic claim. The installed Supabase
+        # Python client does not support .select() chained after .update().
+        claim = supabase.rpc(
+            "claim_pending_notification",
+            {"p_notification_id": notification_id_value},
+        ).execute()
         if not claim.data:
             skipped += 1
             continue
@@ -2237,18 +2231,18 @@ async def process_pending_notifications(x_notification_key: str = Header(default
             }
             if sent_at:
                 payload["sent_at"] = sent_at
-            return (
-                supabase.table("notifications")
-                .update(payload)
-                .eq("id", notification_id_value)
-                .eq("status", "PROCESSING")
-                .select("id")
-                .execute()
-            )
+            try:
+                supabase.table("notifications").update(payload).eq(
+                    "id", notification_id_value
+                ).eq("status", "PROCESSING").execute()
+                return True
+            except Exception:
+                logger.exception("Could not finalize notification %s", notification_id_value)
+                return False
 
         member_id = notification.get("member_id")
         if not member_id:
-            if finish("FAILED", "Notification has no member_id").data:
+            if finish("FAILED", "Notification has no member_id"):
                 failed += 1
             continue
 
@@ -2261,7 +2255,7 @@ async def process_pending_notifications(x_notification_key: str = Header(default
         )
         member = member_result.data[0] if member_result.data else None
         if not member:
-            if finish("FAILED", "Member not found").data:
+            if finish("FAILED", "Member not found"):
                 failed += 1
             continue
 
@@ -2279,7 +2273,7 @@ async def process_pending_notifications(x_notification_key: str = Header(default
             )
 
         if success:
-            if finish("SENT", None, datetime.now(timezone.utc).isoformat()).data:
+            if finish("SENT", None, datetime.now(timezone.utc).isoformat()):
                 sent += 1
             else:
                 logger.error("SMS %s was accepted but its PROCESSING row could not be finalized; reconcile manually", notification_id_value)
@@ -2288,7 +2282,7 @@ async def process_pending_notifications(x_notification_key: str = Header(default
             finish("PROCESSING", f"Ambiguous provider outcome; manual reconciliation required: {detail}"[:500])
             logger.error("SMS %s has ambiguous provider outcome; retained PROCESSING", notification_id_value)
         else:
-            if finish("FAILED", str(detail)[:500]).data:
+            if finish("FAILED", str(detail)[:500]):
                 failed += 1
 
     return {
