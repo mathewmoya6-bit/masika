@@ -3241,11 +3241,21 @@ async def mratiba_callback(request: Request):
             member_number = member_lookup.data[0].get("member_number") if member_lookup.data else None
         except Exception:
             pass
-        if sms_phone and member_number:
+        if sms_phone and member_number and (receipt or provider_reference):
             try:
-                await send_payment_confirmation_sms(sms_phone, str(amount), member_number)
+                paid_row = (
+                    supabase.table("payments")
+                    .select("id")
+                    .eq("mpesa_receipt_number", receipt or provider_reference)
+                    .limit(1)
+                    .execute()
+                )
+                if paid_row.data:
+                    await queue_payment_confirmation_sms(
+                        str(paid_row.data[0]["id"]), str(member_id), str(amount), str(member_number)
+                    )
             except Exception:
-                logger.exception("Ratiba confirmation SMS failed for mandate %s", mandate_id)
+                logger.exception("Ratiba confirmation SMS queue failed for mandate %s", mandate_id)
 
     elif collection_status == "failed":
         failure_count = int(mandate.get("failure_count") or 0) + 1
