@@ -3413,14 +3413,28 @@ async def mpesa_c2b_confirmation(request: Request):
     try:
         data = await request.json()
     except Exception:
-        logger.warning("Paybill C2B: invalid JSON body")
-        return {"ResultCode": 0, "ResultDesc": "Accepted"}
+        # Do not acknowledge a payload that cannot be parsed. A non-zero
+        # Safaricom response allows delivery retry instead of silently losing
+        # a payment that may be valid but was truncated in transit.
+        logger.warning("Paybill C2B: invalid JSON body; requesting callback retry")
+        return {"ResultCode": 1, "ResultDesc": "Invalid callback payload"}
 
     if not isinstance(data, dict):
-        logger.warning("Paybill C2B: unexpected payload type %s", type(data).__name__)
-        return {"ResultCode": 0, "ResultDesc": "Accepted"}
+        logger.warning(
+            "Paybill C2B: unexpected payload type %s; requesting callback retry",
+            type(data).__name__,
+        )
+        return {"ResultCode": 1, "ResultDesc": "Invalid callback payload"}
 
-    logger.info("Paybill C2B callback received: %s", data)
+    # Never write the full callback (which may contain a payer phone number)
+    # to application logs. The full payload remains in the restricted payment
+    # audit record after a successful insert.
+    logger.info(
+        "Paybill C2B callback received: receipt=%s amount=%s account=%s",
+        str(data.get("TransID") or "")[:32],
+        str(data.get("TransAmount") or "")[:24],
+        str(data.get("BillRefNumber") or "")[:40],
+    )
 
     try:
         return await _record_paybill_payment(data)
