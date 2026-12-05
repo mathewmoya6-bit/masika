@@ -2282,7 +2282,7 @@ async def process_pending_notifications(x_notification_key: str = Header(default
             finish("PROCESSING", f"Ambiguous provider outcome; manual reconciliation required: {detail}"[:500])
             logger.error("SMS %s has ambiguous provider outcome; retained PROCESSING", notification_id_value)
         else:
-            if finish("FAILED", str(detail)[:500]).data:
+            if finish("FAILED", str(detail)[:500]):
                 failed += 1
 
     return {
