@@ -1254,6 +1254,57 @@ async def send_payment_confirmation_sms(phone: str, amount: str, member_number: 
     success, _ = await _send_sms(phone, message, "payment confirmation SMS")
     return success
 
+
+async def queue_payment_confirmation_sms(
+    payment_id: str, member_id: str, amount: str, member_number: str
+) -> bool:
+    """Queue one payment receipt SMS per payment; the DB unique index is the final dedupe guard."""
+    if not supabase or not payment_id or not member_id or not member_number:
+        logger.warning("Cannot queue payment confirmation SMS: missing database/payment/member identity")
+        return False
+    message = (
+        f"MASIKA payment confirmation: We have received your KES {amount} "
+        f"payment for membership {member_number}. Thank you."
+    )
+    try:
+        existing = (
+            supabase.table("notifications")
+            .select("id")
+            .eq("payment_id", payment_id)
+            .eq("notification_type", "PAYMENT_CONFIRMATION")
+            .limit(1)
+            .execute()
+        )
+        if existing.data:
+            return True
+        supabase.table("notifications").insert({
+            "member_id": member_id,
+            "payment_id": payment_id,
+            "channel": "SMS",
+            "notification_type": "PAYMENT_CONFIRMATION",
+            "message": message,
+            "status": "PENDING",
+        }).execute()
+        logger.info("Queued payment confirmation SMS for payment %s", payment_id)
+        return True
+    except Exception as exc:
+        # A concurrent callback may have inserted the same notification first.
+        try:
+            duplicate = (
+                supabase.table("notifications")
+                .select("id")
+                .eq("payment_id", payment_id)
+                .eq("notification_type", "PAYMENT_CONFIRMATION")
+                .limit(1)
+                .execute()
+            )
+            if duplicate.data:
+                return True
+        except Exception:
+            pass
+        logger.exception("Could not queue payment confirmation SMS for payment %s: %s", payment_id, exc)
+        return False
+
 # ============================================================
 # APP
 # ============================================================
@@ -2086,8 +2137,9 @@ async def activate_registration(payment: dict):
                 lookup = supabase.table("members").select("member_number").eq("id", member_id).limit(1).execute()
                 member_number = lookup.data[0].get("member_number") if lookup.data else None
                 if member_number:
-                    await send_payment_confirmation_sms(
-                        payment["phone"], str(payment.get("amount", "")), member_number
+                    await queue_payment_confirmation_sms(
+                        str(payment.get("id") or ""), str(member_id),
+                        str(payment.get("amount", "")), str(member_number)
                     )
             except Exception as e:
                 logger.exception(f"Payment SMS failed: {e}")
@@ -3369,10 +3421,9 @@ async def _record_paybill_payment(data: dict) -> dict:
             _reconcile_paybill_credit(member["id"])
             sms_phone = normalised_phone or member.get("phone") or stk_payment.get("phone")
             if sms_phone:
-                try:
-                    await send_payment_confirmation_sms(sms_phone, str(amount), str(member["member_number"]))
-                except Exception:
-                    logger.exception("STK-linked Paybill confirmation SMS failed for member %s", member["id"])
+                await queue_payment_confirmation_sms(
+                    str(stk_payment["id"]), str(member["id"]), str(amount), str(member["member_number"])
+                )
             logger.info(
                 "Paybill C2B receipt linked to existing STK payment: receipt=%s payment_id=%s member=%s",
                 receipt, stk_payment["id"], member["member_number"],
@@ -3458,15 +3509,10 @@ async def _record_paybill_payment(data: dict) -> dict:
         # idempotent reconciliation without creating a second payment.
         _reconcile_paybill_credit(member["id"])
 
-        # Best-effort confirmation SMS to the payer.
-        sms_phone = normalised_phone or member.get("phone")
-        if sms_phone:
-            try:
-                await send_payment_confirmation_sms(
-                    sms_phone, str(amount), str(member["member_number"])
-                )
-            except Exception:
-                logger.exception("Paybill confirmation SMS failed for member %s", member["id"])
+        # Queue confirmation; the existing notification dispatcher sends it once.
+        await queue_payment_confirmation_sms(
+            str(inserted.data[0]["id"]), str(member["id"]), str(amount), str(member["member_number"])
+        )
 
     return {"ResultCode": 0, "ResultDesc": "Accepted"}
 
