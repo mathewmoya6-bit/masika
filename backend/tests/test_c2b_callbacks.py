@@ -34,23 +34,29 @@ def make_request(raw_body: bytes):
 
 class C2BConfirmationContractTests(unittest.IsolatedAsyncioTestCase):
     async def test_invalid_json_returns_retryable_result(self):
-        with patch.object(main, "supabase", object()), \\
-             patch.object(main, "is_ip_allowed", return_value=True):
+        with (
+            patch.object(main, "supabase", object()),
+            patch.object(main, "is_ip_allowed", return_value=True),
+        ):
             result = await main.mpesa_c2b_confirmation(make_request(b"{bad json"))
         self.assertEqual(result["ResultCode"], 1)
 
     async def test_non_object_json_returns_retryable_result(self):
-        with patch.object(main, "supabase", object()), \\
-             patch.object(main, "is_ip_allowed", return_value=True):
+        with (
+            patch.object(main, "supabase", object()),
+            patch.object(main, "is_ip_allowed", return_value=True),
+        ):
             result = await main.mpesa_c2b_confirmation(make_request(b'["not", "an object"]'))
         self.assertEqual(result["ResultCode"], 1)
 
     async def test_valid_object_is_forwarded_to_payment_handler(self):
         expected = {"ResultCode": 0, "ResultDesc": "Accepted"}
         handler = AsyncMock(return_value=expected)
-        with patch.object(main, "supabase", object()), \\
-             patch.object(main, "is_ip_allowed", return_value=True), \\
-             patch.object(main, "_record_paybill_payment", handler):
+        with (
+            patch.object(main, "supabase", object()),
+            patch.object(main, "is_ip_allowed", return_value=True),
+            patch.object(main, "_record_paybill_payment", handler),
+        ):
             result = await main.mpesa_c2b_confirmation(
                 make_request(json.dumps({"TransID": "TEST123"}).encode())
             )
