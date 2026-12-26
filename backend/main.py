@@ -3815,6 +3815,118 @@ async def admin_payment_status(checkout_request_id: str, staff: dict = Depends(g
     }
 
 
+
+# ============================================================
+# ADMIN ARREARS RECOVERY DASHBOARD (read-only)
+# ============================================================
+
+ARREARS_DASHBOARD_ROLES = {"SUPER_ADMIN", "ADMIN", "OPERATIONS", "FINANCE", "SUPPORT", "AUDITOR"}
+
+async def get_current_arrears_admin(credentials: HTTPAuthorizationCredentials = Depends(security)) -> dict:
+    """Verify a Supabase session and require an active authorized Masika staff account."""
+    if not httpx or not supabase:
+        raise HTTPException(status_code=500, detail="Service not available")
+    try:
+        async with httpx.AsyncClient(timeout=15) as client:
+            resp = await client.get(
+                f"{SUPABASE_URL}/auth/v1/user",
+                headers={"Authorization": f"Bearer {credentials.credentials}", "apikey": SUPABASE_KEY},
+            )
+    except Exception:
+        logger.exception("Arrears dashboard authentication lookup failed")
+        raise HTTPException(status_code=503, detail="Could not verify login. Try again.")
+    if resp.status_code != 200:
+        raise HTTPException(status_code=401, detail="Invalid or expired session")
+    auth_user_id = (resp.json() or {}).get("id")
+    if not auth_user_id:
+        raise HTTPException(status_code=401, detail="Invalid session")
+    staff_res = supabase.table("staff").select("id, full_name, status, role_id").eq("auth_user_id", auth_user_id).limit(1).execute()
+    if not staff_res.data:
+        raise HTTPException(status_code=403, detail="Not a staff account")
+    staff = staff_res.data[0]
+    if str(staff.get("status") or "").lower() != "active":
+        raise HTTPException(status_code=403, detail="Staff account is not active")
+    role_code = ""
+    if staff.get("role_id"):
+        role_res = supabase.table("roles").select("role_code").eq("id", staff["role_id"]).limit(1).execute()
+        role_code = str((role_res.data[0] if role_res.data else {}).get("role_code") or "").upper()
+    if role_code not in ARREARS_DASHBOARD_ROLES:
+        raise HTTPException(status_code=403, detail="Your role may not view arrears recovery")
+    staff["role_code"] = role_code
+    return staff
+
+@admin_router.get("/arrears/dashboard")
+async def admin_arrears_dashboard(staff: dict = Depends(get_current_arrears_admin)):
+    """Return current arrears, member status and latest reminder history; never sends SMS."""
+    try:
+        summary_res = supabase.table("member_payment_summary").select(
+            "member_id, member_number, full_name, outstanding, prepaid, oldest_unpaid_month, days_overdue"
+        ).gt("outstanding", 0).order("outstanding", desc=True).limit(2000).execute()
+        summaries = summary_res.data or []
+        member_ids = list({str(x.get("member_id")) for x in summaries if x.get("member_id")})
+        members_by_id = {}
+        notifications_by_id = {}
+        for start in range(0, len(member_ids), 100):
+            batch = member_ids[start:start + 100]
+            if not batch:
+                continue
+            member_res = supabase.table("members").select(
+                "id, phone, member_status, status, is_active, deleted_at, payment_validation_status"
+            ).in_("id", batch).execute()
+            for m in (member_res.data or []):
+                members_by_id[str(m["id"])] = m
+            notice_res = supabase.table("notifications").select(
+                "member_id, status, sent_at, created_at, failure_reason, provider_reference"
+            ).in_("member_id", batch).eq("notification_type", "ARREARS_PAYMENT_REMINDER").order("created_at", desc=True).limit(1000).execute()
+            for n in (notice_res.data or []):
+                key = str(n.get("member_id"))
+                if key not in notifications_by_id:
+                    notifications_by_id[key] = n
+        rows = []
+        total = 0.0
+        for item in summaries:
+            mid = str(item.get("member_id") or "")
+            member = members_by_id.get(mid, {})
+            if member.get("deleted_at"):
+                continue
+            outstanding = float(item.get("outstanding") or 0)
+            if outstanding <= 0:
+                continue
+            total += outstanding
+            rows.append({
+                "member_id": mid,
+                "member_number": item.get("member_number"),
+                "full_name": item.get("full_name"),
+                "phone": member.get("phone"),
+                "member_status": member.get("member_status") or member.get("status") or "UNKNOWN",
+                "is_active": member.get("is_active"),
+                "payment_validation_status": member.get("payment_validation_status"),
+                "outstanding": outstanding,
+                "prepaid": float(item.get("prepaid") or 0),
+                "oldest_unpaid_month": item.get("oldest_unpaid_month"),
+                "days_overdue": item.get("days_overdue"),
+                "last_reminder": notifications_by_id.get(mid),
+            })
+        return {
+            "success": True,
+            "as_of": datetime.now(timezone.utc).isoformat(),
+            "total_outstanding": round(total, 2),
+            "accounts": len(rows),
+            "eligible_active_accounts": sum(
+                1 for x in rows
+                if str(x.get("member_status") or "").upper() == "ACTIVE"
+                and x.get("is_active") is True
+                and str(x.get("payment_validation_status") or "").upper() in {"VALIDATED", "APPROVED", "VERIFIED"}
+                and bool(x.get("phone"))
+            ),
+            "rows": rows,
+        }
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("Failed to build arrears dashboard")
+        raise HTTPException(status_code=500, detail="Could not load arrears data")
+
 # ============================================================
 # MOUNT ROUTERS
 # ============================================================
