@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Arrears Recovery | Masika BBS</title>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+<style>
+:root{--green:#0b5d3b;--gold:#d4a843;--ink:#1f2933;--muted:#667085;--bg:#f3f6f4;--line:#e5e9e7;--red:#b42318}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:14px Inter,Arial,sans-serif}
+header{background:var(--green);color:white;padding:22px 4vw;display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap}
+header h1{font-size:22px;margin:0}header p{margin:5px 0 0;color:#d9e9df;font-size:12px}
+main{max-width:1440px;margin:26px auto;padding:0 22px}.toolbar{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:18px}
+button,.btn{border:0;border-radius:8px;padding:10px 14px;background:var(--green);color:white;font-weight:700;cursor:pointer;text-decoration:none}
+button.secondary,.btn.secondary{background:white;color:var(--green);border:1px solid var(--line)}
+input,select{border:1px solid var(--line);border-radius:8px;padding:10px 12px;font:inherit;background:white}
+#search{min-width:250px;flex:1}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px;margin:18px 0}
+.card{background:white;border:1px solid var(--line);border-radius:12px;padding:18px;box-shadow:0 2px 8px #1020180a}
+.label{color:var(--muted);font-size:12px;font-weight:600}.value{font-size:27px;font-weight:800;margin-top:7px}.hint{font-size:12px;color:var(--muted);margin-top:4px}
+.tablewrap{background:white;border:1px solid var(--line);border-radius:12px;overflow:auto}
+table{width:100%;border-collapse:collapse;min-width:960px}th,td{text-align:left;padding:13px 14px;border-bottom:1px solid var(--line);white-space:nowrap}th{font-size:11px;color:var(--muted);text-transform:uppercase;background:#f8faf9;letter-spacing:.04em}tr:last-child td{border:0}
+.status{display:inline-block;padding:4px 8px;border-radius:20px;font-size:11px;font-weight:700;background:#fff3cd;color:#805b00}.status.active{background:#e7f5ec;color:#146c43}.status.dormant{background:#fce8e6;color:#a12820}
+.small{font-size:12px;color:var(--muted)}#message{padding:14px;background:white;border-radius:8px;margin:12px 0;color:var(--muted)}.error{color:var(--red)!important}
+footer{color:var(--muted);font-size:11px;padding:16px 2px}
+@media(max-width:700px){.cards{grid-template-columns:1fr}main{padding:0 12px}.value{font-size:23px}}
+</style></head>
+<body>
+<header><div><h1>Masika BBS · Arrears Recovery</h1><p>Live outstanding balances, reminder history and collection monitoring</p></div><div><a class="btn secondary" href="admin-dashboard.html">← Admin dashboard</a> <button class="secondary" id="refresh">Refresh</button></div></header>
+<main>
+<div class="toolbar"><input id="search" placeholder="Search member name, number or phone"><select id="status"><option value="">All membership statuses</option><option>ACTIVE</option><option>DORMANT</option><option>INACTIVE</option></select><button id="export" class="secondary">Export CSV</button><span id="updated" class="small"></span></div>
+<div class="cards"><div class="card"><div class="label">Total outstanding</div><div class="value" id="total">KES —</div><div class="hint">Current balance from member payment summary</div></div><div class="card"><div class="label">Accounts in arrears</div><div class="value" id="accounts">—</div><div class="hint">Members with a positive outstanding balance</div></div><div class="card"><div class="label">Eligible active accounts</div><div class="value" id="eligible">—</div><div class="hint">Active, validated members with a phone number</div></div></div>
+<div id="message">Checking your staff session…</div>
+<div class="tablewrap"><table><thead><tr><th>Member</th><th>Member No.</th><th>Phone</th><th>Status</th><th>Outstanding</th><th>Oldest unpaid</th><th>Days overdue</th><th>Last reminder</th><th>SMS status</th></tr></thead><tbody id="rows"><tr><td colspan="9">Loading…</td></tr></tbody></table></div>
+<footer>Read-only recovery dashboard. It does not send SMS or alter member balances. Automated reminders continue under the existing schedule and eligibility controls.</footer>
+</main>
+<script>
+const SUPABASE_URL='https://wpxzlcdrirlcyvfiquld.supabase.co';
+const SUPABASE_ANON_KEY='eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJyb2xlIjoiYW5vbiIsInJlZiI6IndweHpsY2RyaXJsY3l2ZmlxdWxkIiwiaWF0IjoxNzg3OTI3ODA3LCJleHAiOjIxMDM1MDM4MDd9.OUP9pmPbrML_egpHflZtDfLv1_UDM37_BYjtb842xjg';
+const API='https://masika-c921.onrender.com/api';
+const sb=window.supabase.createClient(SUPABASE_URL,SUPABASE_ANON_KEY);
+let dataRows=[];
+const $=id=>document.getElementById(id);
+const kes=n=>'KES '+Number(n||0).toLocaleString('en-KE',{minimumFractionDigits:2,maximumFractionDigits:2});
+function setMessage(msg,error=false){$('message').textContent=msg;$('message').className=error?'error':''}
+async function sessionToken(){
+ const {data,error}=await sb.auth.getSession();
+ if(error||!data.session){location.href='admin-login.html';return null}
+ return data.session.access_token;
+}
+async function load(){
+ $('rows').innerHTML='<tr><td colspan="9">Loading arrears…</td></tr>';
+ try{
+  const token=await sessionToken();if(!token)return;
+  const response=await fetch(API+'/admin/arrears/dashboard',{headers:{Authorization:'Bearer '+token}});
+  const result=await response.json();
+  if(!response.ok){if(response.status===401||response.status===403){setMessage(result.detail||'Staff access denied. Please sign in with an authorized staff account.',true)}else{setMessage(result.detail||'Unable to load arrears.',true)}$('rows').innerHTML='<tr><td colspan="9">No data available.</td></tr>';return}
+  dataRows=result.rows||[];
+  $('total').textContent=kes(result.total_outstanding);$('accounts').textContent=Number(result.accounts||0).toLocaleString();$('eligible').textContent=Number(result.eligible_active_accounts||0).toLocaleString();
+  $('updated').textContent='Updated '+new Date(result.as_of).toLocaleString('en-KE');
+  setMessage('Live arrears data loaded. Reminder dispatch is managed by the existing automated process.');
+  render();
+ }catch(e){setMessage(e.message||'Network error loading dashboard.',true);$('rows').innerHTML='<tr><td colspan="9">Could not load data.</td></tr>'}
+}
+function render(){
+ const term=$('search').value.trim().toLowerCase(),status=$('status').value;
+ const rows=dataRows.filter(x=>(!status||String(x.member_status).toUpperCase()===status)&&(!term||[x.full_name,x.member_number,x.phone].some(v=>String(v||'').toLowerCase().includes(term))));
+ $('rows').innerHTML=rows.length?rows.map(x=>{
+  const n=x.last_reminder||{},last=n.sent_at||n.created_at;
+  const st=String(x.member_status||'UNKNOWN').toLowerCase();
+  return '<tr><td><strong>'+esc(x.full_name||'—')+'</strong><div class="small">'+esc(x.payment_validation_status||'Unverified')+'</div></td><td>'+esc(x.member_number||'—')+'</td><td>'+esc(x.phone||'—')+'</td><td><span class="status '+(st==='active'?'active':st==='dormant'?'dormant':'')+'">'+esc(x.member_status||'UNKNOWN')+'</span></td><td><strong>'+kes(x.outstanding)+'</strong></td><td>'+esc(x.oldest_unpaid_month||'—')+'</td><td>'+Number(x.days_overdue||0)+'</td><td>'+(last?new Date(last).toLocaleDateString('en-KE'):'Never')+'</td><td>'+esc(n.status||'No record')+'</td></tr>';
+ }).join(''):'<tr><td colspan="9">No matching arrears accounts.</td></tr>';
+}
+function esc(v){return String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
+$('refresh').addEventListener('click',load);$('search').addEventListener('input',render);$('status').addEventListener('change',render);
+$('export').addEventListener('click',()=>{
+ const header=['Member','Member Number','Phone','Status','Outstanding','Oldest unpaid month','Days overdue','Last reminder','SMS status'];
+ const lines=[header,...dataRows.map(x=>[x.full_name,x.member_number,x.phone,x.member_status,x.outstanding,x.oldest_unpaid_month,x.days_overdue,x.last_reminder?.sent_at||x.last_reminder?.created_at||'',x.last_reminder?.status||''])];
+ const csv=lines.map(row=>row.map(v=>'"'+String(v??'').replace(/"/g,'""')+'"').join(',')).join('\r\n');
+ const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([csv],{type:'text/csv'}));a.download='masika-arrears-'+new Date().toISOString().slice(0,10)+'.csv';a.click();URL.revokeObjectURL(a.href);
+});
+load();
+</script></body></html>
