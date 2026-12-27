@@ -1,0 +1,12 @@
+User-agent: *
+Allow: /
+Disallow: /admin
+Disallow: /admin-
+Disallow: /dashboard
+Disallow: /members
+Disallow: /member-details
+Disallow: /payment
+Disallow: /login
+Disallow: /register
+Disallow: /agent-apply
+Sitemap: https://www.masikabbs.com/sitemap.xml
