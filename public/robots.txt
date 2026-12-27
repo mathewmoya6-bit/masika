@@ -5,7 +5,5 @@ Disallow: /admin-
 Disallow: /dashboard
 Disallow: /members
 Disallow: /member-details
-Disallow: /payment
 Disallow: /login
-Disallow: /register
 Sitemap: https://www.masikabbs.com/sitemap.xml
