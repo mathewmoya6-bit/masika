@@ -5,5 +5,4 @@ Disallow: /admin-
 Disallow: /dashboard
 Disallow: /members
 Disallow: /member-details
-Disallow: /login
 Sitemap: https://www.masikabbs.com/sitemap.xml
